@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.0 — Mudi 4.10.4 and fleet-wide fixes
+
+- Wan device resolution: default route now outranks `uci network.wan.device`
+  (only `ubus` is ahead of it). The Mudi 4.10.4 has no
+  `network.interface.wan` and a config device of `eth0` while the real egress
+  is the cellular `rmnet_data0`; previous order picked `eth0`.
+- 4.10 `sqm.@service[0]` holds only `inited`: `sqm_gl_service` now requires
+  `enabled` or `qdisc` on the service section before `check` reports on it or
+  `fix` writes to it, so no keys are invented that the GL UI never sets.
+- `fix` refuses when the resolved device is a bridge (`br-lan`, …): a mesh
+  node is not a gateway.
+- Package detection probes `/usr/bin/opkg` as well as `/bin/opkg` (Mudi's
+  opkg is only at `/bin/opkg` and not on the ssh PATH).
+- `check` wording for missing SQM covers 4.9+ mesh nodes too.
+- Probe data for GL-E5800 (Mudi 4.10.4, Qualcomm SDXPINN, opkg, cellular WAN)
+  recorded in the README.
+- Sandbox: 44 checks, including the Mudi layout, the bridge refusal, and a
+  stub-`uci` quoting bug of its own (`show` now quotes option values).
+
 ## 1.0.1 — data from the Velica 7 kit
 
 - QoS detection fixed: GL firmware writes `qos.general.enable`, not

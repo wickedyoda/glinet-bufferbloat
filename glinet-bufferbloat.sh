@@ -54,7 +54,7 @@ openwrt_version() {
 pkg_manager() {
     if have apk || [ -x "${ROOT}/usr/bin/apk" ]; then
         echo apk
-    elif have opkg || [ -x "${ROOT}/bin/opkg" ]; then
+    elif have opkg || [ -x "${ROOT}/bin/opkg" ] || [ -x "${ROOT}/usr/bin/opkg" ]; then
         echo opkg
     else
         echo none
@@ -71,11 +71,17 @@ wan_device() {
         [ -n "$dev" ] || dev=$(ubus call network.interface.wan status 2>/dev/null \
               | sed -n 's/.*"device": *"\([^"]*\)".*/\1/p' | head -1)
     fi
-    if [ -z "$dev" ] && have uci; then
-        dev=$(uci -q get network.wan.device 2>/dev/null || true)
-    fi
+    # Cellular WANs (Mudi on 4.10) have no network.interface.wan at all and a
+    # network.wan.device of eth0 that is not carrying traffic; the default
+    # route is the honest answer there, so it outranks the config.
     if [ -z "$dev" ] && have ip; then
         dev=$(ip route show default 2>/dev/null | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -1)
+        case "$dev" in
+            tailscale*|lo) dev="" ;;
+        esac
+    fi
+    if [ -z "$dev" ] && have uci; then
+        dev=$(uci -q get network.wan.device 2>/dev/null || true)
     fi
     printf '%s' "$dev"
 }
@@ -90,7 +96,12 @@ sqm_installed() {
 # sqm-scripts as installed on 4.8?
 sqm_gl_service() {
     have uci || return 1
-    [ -n "$(uci -q get sqm.@service[0] 2>/dev/null || true)" ]
+    [ -n "$(uci -q get sqm.@service[0] 2>/dev/null || true)" ] || return 1
+    # 4.10.x (Mudi) has the service section with only "inited" in it; the
+    # enabled/qdisc/rate keys live on the queue alone. Only 4.11+ keeps
+    # them on the service section, so only then is there a service to set.
+    [ -n "$(uci -q get sqm.@service[0].enabled 2>/dev/null || true)" ] && return 0
+    [ -n "$(uci -q get sqm.@service[0].qdisc 2>/dev/null || true)" ]
 }
 
 sqm_service_enabled() {
@@ -166,7 +177,7 @@ cmd_check() {
     fi
 
     if ! sqm_installed; then
-        bad "no SQM installed -- this firmware has no built-in SQM (4.8.x ships without it)"
+        bad "no SQM installed -- 4.8.x ships without it, and some 4.9+ mesh nodes too"
         say "        fix: $PROG fix   (installs sqm-scripts)"
         return 4
     fi
@@ -400,6 +411,12 @@ cmd_fix() {
 
     dev=$(wan_device) || true
     [ -n "$dev" ] || die "could not determine the WAN device"
+    # A bridge (br-lan, br-guest...) means we resolved the LAN side: this is a
+    # mesh node or a LAN-only box, and shaping it would throttle the LAN.
+    case "$dev" in
+        br-*|lan*|tailscale*|lo)
+            die "resolved '${dev}', which is the LAN side -- this looks like a mesh node; SQM belongs on the gateway router" ;;
+    esac
 
     if ! sqm_installed; then
         install_sqm

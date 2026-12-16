@@ -32,6 +32,9 @@ expect_rc() {
 expect_word() {
     if printf '%s' "$out" | grep -q -- "$2"; then ok "$1"; else nope "$1 (missing: $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
 }
+expect_not_word() {
+    if printf '%s' "$out" | grep -q -- "$2"; then nope "$1 (found: $2)"; else ok "$1"; fi
+}
 db_get() { awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$E/uci.db" 2>/dev/null; }
 
 # ---- stubs ----------------------------------------------------------------
@@ -77,7 +80,7 @@ case "$cmd" in
         v=substr($0, length(k)+2)
         split(k, parts, ".")
         if (length(parts)==2) printf "%s=%s\n", k, v
-        else printf "%s=%s\n", k, v
+        else printf "%s=\047%s\047\n", k, v
       }' "$DB"
     ;;
 esac
@@ -101,12 +104,16 @@ STUB
 
 cat > "$STUBS/ubus" <<'STUB'
 #!/bin/sh
-printf '{"up":true,"l3_device":"eth2","device":"eth2","proto":"dhcp"}\n'
+if [ "${GLBB_UBUS_WAN:-eth2}" = none ]; then
+    echo "Command failed: Not found"
+    exit 1
+fi
+printf '{"up":true,"l3_device":"%s","device":"%s","proto":"dhcp"}\n' "${GLBB_UBUS_WAN:-eth2}" "${GLBB_UBUS_WAN:-eth2}"
 STUB
 
 cat > "$STUBS/ip" <<'STUB'
 #!/bin/sh
-echo "default via 192.168.1.1 dev eth2 proto dhcp src 192.168.1.2 metric 10"
+echo "default via 192.168.1.1 dev ${GLBB_DEFAULT_DEV:-eth2} proto dhcp src 192.168.1.2 metric 10"
 STUB
 
 cat > "$STUBS/ping" <<'STUB'
@@ -172,6 +179,29 @@ new_env() {
     echo "firewall.@defaults[0].flow_offloading=0" >> "$DB"
     echo "firewall.@defaults[0].flow_offloading_hw=0" >> "$DB"
     echo "firewall.@defaults[0].nss_offloading=0" >> "$DB"
+
+    if [ "$variant" = "mudi" ]; then
+        echo "4.10.4" > "$E/etc/glversion"
+        echo 'PRETTY_NAME="OpenWrt 23.05.4"' > "$E/etc/os-release"
+        cp "$PKG_STUB" "$E/bin/opkg"
+        cp "$INIT_TEMPLATE" "$E/etc/init.d/sqm"; chmod +x "$E/etc/init.d/sqm"
+        : > "$E/usr/lib/sqm/run.sh"
+        {
+          echo "sqm.eth1=queue"
+          echo "sqm.eth1.enabled=0"
+          echo "sqm.eth1.interface=br-lan"
+          echo "sqm.eth1.upload=0"
+          echo "sqm.eth1.download=0"
+          echo "sqm.eth1.qdisc=cake"
+          echo "sqm.eth1.script=piece_of_cake.qos"
+          echo "sqm.@service[0]=service"
+          echo "sqm.@service[0].inited=1"
+          echo "network.wan.device=eth0"
+        } >> "$DB"
+        echo noqueue > "$E/tc.state"
+        cp "$DB" "$E/etc/config/sqm"
+        return 0
+    fi
 
     if [ "$variant" = "48" ]; then
         echo "4.8.2" > "$E/etc/glversion"
@@ -267,6 +297,24 @@ run "$SUT" check
 expect_rc "check: QoS enable=1 exits 3" 3
 expect_word "check: flags GL QoS via enable key" "QoS is enabled; SQM and QoS"
 
+# ---- 3c. Mudi 4.10.4: no wan interface, cellular default route -----------
+
+new_env mudi
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+export GLBB_UBUS_WAN=none GLBB_DEFAULT_DEV=rmnet_data0
+run "$SUT" check
+expect_rc "mudi: check exits 3" 3
+expect_word "mudi: WAN device from the default route" "WAN device: rmnet_data0"
+expect_not_word "mudi: no service-section-enabled claim" "@service[0].enabled=0"
+expect_word "mudi: says no queue matches the cellular device" "no SQM queue matches WAN device rmnet_data0"
+
+run "$SUT" fix --upload 20000
+expect_rc "mudi: fix exits 0" 0
+[ "$(db_get sqm.wan.interface)" = "rmnet_data0" ] && ok "mudi: wan queue bound to rmnet_data0" || nope "mudi: wan queue interface is $(db_get sqm.wan.interface)"
+[ "$(db_get sqm.wan.upload)" = "20000" ] && ok "mudi: upload rate written" || nope "mudi: upload rate is $(db_get sqm.wan.upload)"
+if grep -q 'sqm.@service\[0\].enabled' "$E/uci.db"; then nope "mudi: @service.enabled invented on 4.10"; else ok "mudi: 4.10 service section left alone"; fi
+unset GLBB_UBUS_WAN GLBB_DEFAULT_DEV
+
 # ---- 4. check: firmware 4.11 without SQM ---------------------------------
 
 new_env nosqm
@@ -316,6 +364,17 @@ run "$SUT" fix --upload 90000
 expect_rc "4.8 fix: exits 0" 0
 grep -q 'opkg install sqm-scripts' "$GLBB_PKG_LOG" 2>/dev/null && ok "4.8 fix: installed sqm-scripts via opkg" || nope "4.8 fix: opkg install not called"
 [ "$(db_get sqm.wan.upload)" = "90000" ] && ok "4.8 fix: rate written" || nope "4.8 fix: no queue written"
+
+# ---- 8b. fix refuses on a LAN bridge (mesh node) --------------------------
+
+new_env 48
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state" GLBB_PKG_LOG="$WORK/pkgnode.log"
+export GLBB_UBUS_WAN=none GLBB_DEFAULT_DEV=br-lan
+run "$SUT" fix --upload 90000
+expect_rc "node: fix refuses a br-lan WAN with exit 2" 2
+expect_word "node: explains it looks like a mesh node" "mesh node"
+if [ -s "$GLBB_PKG_LOG" ]; then nope "node: package manager was already called"; else ok "node: nothing installed before the refusal"; fi
+unset GLBB_UBUS_WAN GLBB_DEFAULT_DEV
 
 # ---- 9. test: latency under load -----------------------------------------
 
