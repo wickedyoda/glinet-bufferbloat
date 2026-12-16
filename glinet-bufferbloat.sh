@@ -3,10 +3,13 @@
 # glinet-bufferbloat -- check for bufferbloat on GL.iNet routers running
 # firmware 4.8.x - 4.11.x, and fix it with SQM (cake).
 #
-# Verified against firmware 4.11.0 (OpenWrt 25.12-snapshot, kernel 6.12.94,
-# apk, gl-sdk4-sqm + sqm-scripts 1.7.2). Firmware 4.8.x has no built-in SQM:
-# there the only supported path is installing sqm-scripts with opkg, which
-# --fix does.
+# Verified read-only against firmware 4.11.0 on four GL.iNet units:
+#   GL-BE14000 (MT7988A) WAN eth2, GL-VB7200BE (MT7988D) WAN eth1 @2500 Mb/s,
+#   and 2x GL-VB3600BE nodes (MT7987B) that ship without SQM at all while
+#   sqm-scripts + kmod-sched-cake are present in their apk feeds.
+# All: OpenWrt 25.12-SNAPSHOT, kernel 6.12.94, apk, gl-sdk4-sqm where present.
+# Firmware 4.8.x has no built-in SQM: there the only supported path is
+# installing sqm-scripts with opkg, which --fix does.
 #
 # Usage:
 #   glinet-bufferbloat.sh check            state + verdict (default)
@@ -142,7 +145,9 @@ acceleration_any_on() {
 
 qos_enabled() {
     have uci || return 1
-    uci -q show qos 2>/dev/null | grep -qE "\.enabled='1'"
+    # GL's QoS config uses "enable" (qos.general.enable); some builds use
+    # "enabled" -- match both.
+    uci -q show qos 2>/dev/null | grep -qE "\.(enabled|enable)='1'"
 }
 
 # ---- commands -------------------------------------------------------------

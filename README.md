@@ -54,9 +54,17 @@ environment error, `3` SQM present but not shaping, `4` no SQM installed.
 
 ## What it knows about firmware 4.8 – 4.11
 
-Verified against a live GL.iNet router on **4.11.0** (OpenWrt 25.12-SNAPSHOT,
-kernel 6.12.94, `apk`, `gl-sdk4-sqm` + `sqm-scripts` 1.7.2, cake module built
-in), and written to tolerate the older range:
+Probed read-only on the routers below, all on firmware **4.11.0**
+(OpenWrt 25.12-SNAPSHOT, kernel 6.12.94, `apk`, `sch_cake` + `ifb` built in),
+and written to tolerate the older range:
+
+| Unit | SoC | WAN device | SQM state found |
+| --- | --- | --- | --- |
+| GL-BE14000 (Flint 4) | MT7988A | `eth2`, 1000 Mb/s | `gl-sdk4-sqm` + `sqm-scripts` 1.7.2 installed; service and `wan` queue both `enabled=0`; rates pre-filled 987000/893000 kbit |
+| GL-VB7200BE (Velica 7 main) | MT7988D | `eth1`, 2500 Mb/s | installed; service and `wan` queue `enabled=0`; rates **0** (so `fix` needs `--upload` or a working `ethtool`); `cake-autorate` config present (`enabled=0`); root qdisc left as `htb` by GL's QoS |
+| GL-VB3600BE (Velica 7 node ×2) | MT7987B | none (mesh node) | **SQM not installed at all** — but `sqm-scripts-1.7.2-r1` and `kmod-sched-cake-6.12.94-r1` are in its apk feed, so `fix` installs them |
+
+What that means for the script:
 
 - **4.8.x has no built-in SQM.** It is opkg-based (OpenWrt 23.05 on most
   models) and `luci-app-sqm` / `sqm-scripts` have to be installed. `fix` does
@@ -77,6 +85,15 @@ in), and written to tolerate the older range:
   `nss_offloading` under `firewall.@defaults[0]` (the NSS flag is present on
   Qualcomm models). The admin panel does the same when SQM is switched on in
   4.9+.
+- **GL's QoS toggle is `qos.general.enable`**, not `enabled` (seen on both the
+  BE14000 and the VB7200BE); `check` matches either spelling. On MediaTek
+  models GL's QoS leaves an `htb` root qdisc on the WAN even when disabled,
+  so `tc` showing `htb` there does not mean QoS is running — the uci key
+  does.
+- **Nodes without SQM** (VB3600BE) report exit 4; `fix` installs
+  `sqm-scripts` + `kmod-sched-cake` from the apk feed and configures a `wan`
+  queue. On a mesh node there is no WAN of its own, so point it at a device
+  explicitly or skip it — SQM belongs on the gateway.
 
 ## Measuring honestly
 

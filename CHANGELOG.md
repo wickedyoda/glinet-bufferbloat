@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.1 — data from the Velica 7 kit
+
+- QoS detection fixed: GL firmware writes `qos.general.enable`, not
+  `enabled`; `check` now matches both (found on the VB7200BE).
+- Documented the probe results from four 4.11.0 units: GL-BE14000 (WAN
+  `eth2`), GL-VB7200BE (WAN `eth1` @2500 Mb/s, both rates at 0), and two
+  GL-VB3600BE nodes that ship without SQM but have `sqm-scripts` in their
+  apk feed.
+- Sandbox: new case for QoS enabled via `qos.general.enable`.
+
 ## 1.0.0 — initial release
 
 - `check`: reports firmware, WAN device, SQM state (GL service section and

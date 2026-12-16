@@ -257,6 +257,16 @@ run "$SUT" check
 expect_rc "check: acceleration conflict exits 3" 3
 expect_word "check: flags Network Acceleration" "Network Acceleration is on"
 
+# ---- 3b. check: GL QoS enabled via qos.general.enable --------------------
+
+new_env disabled
+echo "qos.general=qos" >> "$E/uci.db"
+echo "qos.general.enable=1" >> "$E/uci.db"
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run "$SUT" check
+expect_rc "check: QoS enable=1 exits 3" 3
+expect_word "check: flags GL QoS via enable key" "QoS is enabled; SQM and QoS"
+
 # ---- 4. check: firmware 4.11 without SQM ---------------------------------
 
 new_env nosqm
