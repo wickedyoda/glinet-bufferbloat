@@ -578,15 +578,82 @@ ask() {
 step() { printf '\n[Step %s/%s] %s\n' "$1" "$2" "$3"; }
 explain() { printf '   %s\n' "$1"; }
 
-ask_kbit() {
-    # ask_kbit <var> <prompt> <default>
-    local __out=""
+clear_screen() {
+    [ -t 1 ] || return 0
+    if have clear; then clear 2>/dev/null && return 0; fi
+    printf '\033[2J\033[H'
+}
+
+pause() {
+    [ -t 0 ] || return 0
+    printf '\n   (press Enter to continue) '
+    IFS= read -r _pause_any || true
+    printf '\n'
+}
+
+confirm() {
+    # confirm <prompt> <default y|n>; returns 0 for yes
+    local d="${2:-y}"
+    if [ "$d" = y ]; then
+        ask "$1 [Y/n]: " y
+    else
+        ask "$1 [y/N]: " n
+    fi
+    case "$ANS" in
+        [Yy]|[Yy][Ee][Ss]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+human_rate() {
+    # kbit/s -> "90 Mbit/s" when it rounds nicely, else "90000 kbit/s"
+    local k="$1"
+    if [ "$k" -ge 1000 ] 2>/dev/null; then
+        awk "BEGIN{printf \"%.0f Mbit/s\", $k/1000}"
+    else
+        printf '%s kbit/s' "$k"
+    fi
+}
+
+parse_rate() {
+    # parse_rate <text> -> kbit/s on stdout, returns 1 if not understood.
+    # "90", "90M", "90mbps" mean Mbit/s; "90000", "90000k" mean kbit/s; a bare
+    # number of 1000 or less is taken as Mbit/s, above that as kbit/s.
+    local raw num unit
+    raw=$(printf '%s' "$1" | tr -d ' ' | tr 'A-Z' 'a-z')
+    case "$raw" in
+        *mbps) num=${raw%mbps}; unit=m ;;
+        *mbit) num=${raw%mbit}; unit=m ;;
+        *m)    num=${raw%m}; unit=m ;;
+        *kbps) num=${raw%kbps}; unit=k ;;
+        *kbit) num=${raw%kbit}; unit=k ;;
+        *k)    num=${raw%k}; unit=k ;;
+        *)     num=$raw; unit=auto ;;
+    esac
+    case "$num" in ''|*[!0-9]*) return 1 ;; esac
+    case "$unit" in
+        m) echo $((num * 1000)) ;;
+        k) echo "$num" ;;
+        auto)
+            if [ "$num" -le 1000 ]; then echo $((num * 1000)); else echo "$num"; fi
+            ;;
+    esac
+}
+
+ask_rate() {
+    # ask_rate <var> <prompt> <default-kbit>; default may be 0 (must type one)
+    local __out="" __k=""
     while :; do
-        ask "$2" "$3"
-        case "$ANS" in
-            ''|*[!0-9]*) explain "'$ANS' is not a whole number of kbit/s - try again." ;;
-            *) __out=$ANS; break ;;
-        esac
+        if [ "${3:-0}" -gt 0 ] 2>/dev/null; then
+            ask "$2" "$3"
+        else
+            ask "$2" ""
+        fi
+        if __k=$(parse_rate "$ANS") && [ "$__k" -gt 0 ] 2>/dev/null; then
+            __out=$__k
+            break
+        fi
+        explain "Sorry, I did not understand '$ANS'. Type a number like 90 (Mbit/s) or 90000 (kbit/s)."
     done
     eval "$1=\$__out"
 }
@@ -602,102 +669,217 @@ find_vlan_tool() {
     return 1
 }
 
+# Plain-language version of 'check': says what each technical fact means.
+friendly_summary() {
+    local dev fw q qdisc
+    dev=$(wan_device 2>/dev/null || true)
+    fw=$(firmware_version)
+    printf '   What I see on this router:\n'
+    printf '     - Router software: %s (%s)\n' "$fw" "$(openwrt_version)"
+    printf '     - Internet connection (WAN): %s\n' "${dev:-unrecognised}"
+    if ! sqm_installed; then
+        printf '     - Smart queue feature: not installed yet (I can install it for you)\n'
+    else
+        q=$(sqm_queue_for "$dev" 2>/dev/null || true)
+        if [ -n "$q" ] && sqm_queue_enabled "$q"; then
+            printf '     - Smart queue feature: installed and switched ON\n'
+        else
+            printf '     - Smart queue feature: installed but switched OFF\n'
+        fi
+    fi
+    if acceleration_any_on; then
+        printf '     - Hardware speed-up ("Network Acceleration"): ON\n'
+        printf '       This bypasses smart queueing, so it will be switched off for you.\n'
+    else
+        printf '     - Hardware speed-up ("Network Acceleration"): off (good)\n'
+    fi
+    if qos_enabled; then
+        printf '     - Built-in QoS feature: ON (cannot run together with smart queue)\n'
+    else
+        printf '     - Built-in QoS feature: off (good)\n'
+    fi
+    qdisc=$(live_egress_qdisc "$dev" 2>/dev/null || echo none)
+    if [ "$qdisc" = cake ]; then
+        printf '     - Protection from lag while busy: ON\n'
+    else
+        printf '     - Protection from lag while busy: OFF\n'
+    fi
+    printf '\n'
+    if [ "$qdisc" = cake ] && { ! sqm_installed || { q=$(sqm_queue_for "$dev" 2>/dev/null || true); [ -n "$q" ] && sqm_queue_enabled "$q"; }; }; then
+        printf '   In short: the protection is already on. Nothing needs to change.\n'
+    else
+        printf '   In short: the protection is off. Without it the internet can lag\n'
+        printf '   whenever somebody is uploading or downloading heavily.\n'
+    fi
+}
+
 cmd_wizard() {
     local total=7 dev up down suggest tool
 
-    printf '%s - guided setup\n' "$PROG"
-    printf 'Nothing is changed until you confirm at step 6.\n'
+    clear_screen
+    printf '\n  %s - friendly guided setup\n' "$PROG"
+    printf '  ==================================================\n\n'
+    printf '  I will explain each step before doing it. Nothing on this\n'
+    printf '  router changes until you say yes at step 6.\n'
 
-    step 1 $total "What this is for"
-    explain "Bufferbloat is latency that shows up only when the line is busy: pings are"
-    explain "fine at idle, then climb while something uploads or downloads. It comes from"
-    explain "big queues in the router or modem."
-    explain "The cure is Smart Queue Management (SQM) with the 'cake' qdisc on the WAN:"
-    explain "short queues plus a send rate a little below the real line speed, so the"
-    explain "router queues packets fairly instead of the modem building a backlog."
+    step 1 $total "What we are fixing"
+    explain "Does your internet feel fine, then turn sluggish the moment somebody"
+    explain "uploads a video or downloads a game? Pages crawl, video calls break up,"
+    explain "games lag. That is called 'bufferbloat': too much data queued up inside"
+    explain "the router or modem."
+    explain ""
+    explain "The fix is a feature called 'smart queueing' (SQM). It makes the router"
+    explain "send data at a steady rate a little below your real speed and share it"
+    explain "fairly between everyone, so the line stays responsive while it is busy."
+    explain ""
+    explain "There is nothing to install on your phone or computer - this is all"
+    explain "done inside the router."
+    pause
 
-    step 2 $total "Reading the current state (read-only)"
-    explain "Firmware, package manager, WAN device, whether SQM is installed and enabled,"
-    explain "and which qdisc is really attached to the WAN right now."
-    cmd_check || true
+    clear_screen
+    step 2 $total "A look at your router (only looking, nothing is changed)"
+    explain "I will ask the router what software it runs, where the internet comes"
+    explain "in, and whether smart queueing is present and switched on."
+    explain ""
+    friendly_summary
+    pause
 
-    step 3 $total "Measuring latency, idle vs under load (optional)"
-    explain "Pings once with the line idle, then again while downloading at full speed,"
-    explain "and compares the averages. A jump over 30 ms is bufferbloat."
-    explain "For an honest number run it from a LAN client too: the router's CPU may not"
-    explain "fill a fast line by itself."
-    ask "Run the latency test now? [Y/n]: " y
-    case "$ANS" in
-        [Nn]*) explain "Skipped." ;;
-        *) cmd_test --seconds 10 --streams 4 || true ;;
-    esac
+    clear_screen
+    step 3 $total "Test the problem (optional, about 20 seconds)"
+    explain "I will measure how quickly the router responds when the internet is"
+    explain "idle, then again while a big download is running."
+    explain "If the second number is much higher, that is the lag problem in action."
+    explain ""
+    explain "If you run this on the router itself, a very fast line may look fine"
+    explain "even when the problem exists. Running it on a normal computer gives the"
+    explain "truest picture, but surprising numbers show up here too."
+    explain ""
+    if confirm "Run this test now?" y; then
+        cmd_test --seconds 10 --streams 4 || true
+        explain ""
+        explain "How to read it: a jump of 5 ms or less is fine, 5-30 ms is mild,"
+        explain "more than 30 ms is the problem this guide fixes."
+    else
+        explain "Skipped - that is fine, the fix does not depend on it."
+    fi
+    pause
 
-    step 4 $total "Choose how to shape traffic"
-    explain "1) SQM/cake on the WAN - one smart queue for the whole line (recommended;"
-    explain "   this is what 'fix' configures)."
-    explain "2) Per-VLAN QoS - HTB classes with cake leaves, one per bridge, so LAN, IoT,"
-    explain "   guest and Tailscale each get their own share and priority"
-    explain "   (glinet-vlan-qos.sh / glinet-vlan-qos-setup.sh from this repository)."
-    explain "3) Stop here and change nothing."
-    ask "Choice [1-3, default 1]: " 1
+    clear_screen
+    step 4 $total "How would you like to go on?"
+    explain "  1) Simple (recommended): one smart queue for the whole connection."
+    explain "     Best for most homes - I will set this up for you now."
+    explain "  2) Advanced: a separate speed share and priority for each network"
+    explain "     (home, guest, smart-home devices, VPN). Opens the per-network tool."
+    explain "  3) Stop here and leave the router exactly as it is."
+    explain ""
+    ask "Type 1, 2 or 3 [1]: " 1
     case "$ANS" in
         2)
             tool=$(find_vlan_tool glinet-vlan-qos-setup.sh || true)
             if [ -n "$tool" ]; then
-                explain "Handing over to $tool - it asks for the per-VLAN ceilings and writes"
-                explain "/etc/gl-qos-vlan.conf; then glinet-vlan-qos.sh start applies it."
+                explain ""
+                explain "Opening the per-network tool ($tool). It asks how much speed"
+                explain "each network may use, saves the answers, and then you can start"
+                explain "it with: glinet-vlan-qos.sh start"
+                pause
                 ( cd "$(dirname "$tool")" || exit 1; sh "$tool" )
                 return $?
             fi
-            explain "glinet-vlan-qos-setup.sh was not found next to this script, in"
-            explain "/usr/local/sbin or in /root. It ships in this repository:"
+            explain ""
+            explain "The per-network tool (glinet-vlan-qos-setup.sh) is not on this router."
+            explain "It comes with this script in the same project:"
             explain "  https://github.com/wickedyoda/glinet-bufferbloat"
             return 0
             ;;
-        3) explain "Stopping. Nothing was changed."; return 0 ;;
+        3)
+            explain ""
+            explain "Stopping. Nothing was changed."
+            return 0
+            ;;
         *) : ;;
     esac
 
     dev=$(wan_device) || true
     if [ -z "$dev" ]; then
-        die "could not determine the WAN device"
+        die "could not find the internet connection on this router"
     fi
     case "$dev" in
         br-*|lan*|tailscale*|lo)
-            die "resolved '${dev}', which is the LAN side - this is a mesh node; SQM belongs on the gateway" ;;
+            die "the internet seems to come in on '$dev', which is the home-network side - this looks like a satellite unit of a mesh, and the settings should be done on the main router instead" ;;
     esac
+    pause
 
-    step 5 $total "Rates"
-    explain "cake needs a ceiling to shape to: about 90-95% of your measured upload, so"
-    explain "the router (which can queue fairly) is the bottleneck and the modem never"
-    explain "builds a backlog. Leave download at 0: this script shapes egress only."
+    clear_screen
+    step 5 $total "How fast is your internet?"
+    explain "To keep the line smooth, the router needs to know your upload speed -"
+    explain "the speed at which you SEND data. A free speed test (for example"
+    explain "speedtest.net) shows it."
+    explain ""
+    explain "Enter about 90% of that number: a little below the real speed gives the"
+    explain "smoothest result. You can type '90' for 90 Mbit/s, or '90000' for kbit/s."
+    explain ""
     suggest=$(guess_rate "$dev" 2>/dev/null || echo 0)
     if [ "$suggest" -gt 0 ] 2>/dev/null; then
-        explain "Link speed on $dev suggests about ${suggest} kbit/s upload (90%)."
+        explain "The connection itself reports $(human_rate "$suggest") of upload capacity."
     else
-        explain "No usable link speed on $dev; enter your upload speed in kbit/s."
+        explain "I could not read the speed from the connection, so please type it in."
     fi
-    ask_kbit up "Upload ceiling in kbit/s [${suggest}]: " "${suggest:-0}"
-    if [ "$up" = "0" ]; then
-        die "an upload rate is required; SQM not applied"
-    fi
-    ask_kbit down "Download ceiling in kbit/s [0 = upload only]: " 0
+    explain ""
+    ask_rate up "Upload speed (or press Enter to use $(human_rate "${suggest:-0}")): " "${suggest:-0}"
+    explain ""
+    explain "Got it - I will cap uploads at $(human_rate "$up") ($up kbit/s)."
 
-    step 6 $total "Preview, then apply"
-    explain "This is exactly what 'fix --upload $up --download $down' would change:"
+    if confirm "Also limit download speed? Most homes do not need this." n; then
+        ask_rate down "Download limit (e.g. 500 for 500 Mbit/s): " 0
+        explain "Download will be capped at $(human_rate "$down")."
+    else
+        down=0
+        explain "Download is left alone - upload is where most queueing happens."
+    fi
+    pause
+
+    clear_screen
+    step 6 $total "Ready to apply - here is exactly what will change"
+    explain "  - Switch ON the smart queue on the internet connection ($dev), using"
+    explain "    the 'cake' method: fair sharing, keeps the line responsive."
+    explain "  - Cap upload speed at $(human_rate "$up")."
+    if [ "$down" -gt 0 ] 2>/dev/null; then
+        explain "  - Cap download speed at $(human_rate "$down")."
+    else
+        explain "  - Leave download speed alone."
+    fi
+    explain "  - Switch OFF 'Network Acceleration' if it is on - the smart queue"
+    explain "    cannot work while it is enabled."
+    explain "  - Save a copy of the current settings first, so everything can be"
+    explain "    undone with: $PROG revert"
+    explain ""
+    explain "Technical preview (nothing has been changed yet):"
     DRY_RUN=1 cmd_fix --upload "$up" --download "$down" || true
     DRY_RUN=0
-    ask "Apply this now? [Y/n]: " y
-    case "$ANS" in
-        [Nn]*) explain "Not applied. Nothing was changed."; return 0 ;;
-    esac
+    explain ""
+    if ! confirm "Apply these changes now?" y; then
+        explain "OK - nothing was changed. Run the guide again any time."
+        return 0
+    fi
     cmd_fix --upload "$up" --download "$down" || return $?
 
-    step 7 $total "Verify"
-    explain "Re-reading the router: the egress qdisc on $dev should now be cake with the"
-    explain "rate we set, and the verdict should report SQM is active."
+    clear_screen
+    step 7 $total "Checking the result"
+    explain "Asking the router whether the smart queue is now doing its job..."
+    explain ""
     cmd_check || true
-    explain "To undo: $PROG revert     To measure again: $PROG test"
+    explain ""
+    explain "In plain terms: the line is now protected. When somebody is using the"
+    explain "internet heavily, the router slows the surplus traffic a little instead"
+    explain "of letting everything (calls, games, browsing) lag."
+    pause
+
+    clear_screen
+    printf '  All done.\n\n'
+    explain "Useful things to remember:"
+    explain "  - Undo everything:  $PROG revert"
+    explain "  - Look again:       $PROG check"
+    explain "  - Speed test:       $PROG test"
     return 0
 }
 
