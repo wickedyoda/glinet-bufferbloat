@@ -418,12 +418,17 @@ cmd_fix() {
             die "resolved '${dev}', which is the LAN side -- this looks like a mesh node; SQM belongs on the gateway router" ;;
     esac
 
+    say "[1/5] WAN device is ${dev}"
     if ! sqm_installed; then
+        say "[2/5] SQM is not installed on this box - installing sqm-scripts + kmod-sched-cake"
         install_sqm
         sqm_installed || die "SQM still not installed after package install"
+    else
+        say "[2/5] SQM is installed"
     fi
 
     local backup
+    say "[3/5] Backing up /etc/config/sqm, firewall and qos"
     backup=$(backup_config)
     say "Backup saved: $backup"
 
@@ -453,6 +458,7 @@ cmd_fix() {
         fi
     fi
 
+    say "[4/5] Clearing Network Acceleration and writing SQM cake on ${dev} (upload ${upload} kbit, download ${download} kbit)"
     # Disable Network Acceleration: it bypasses SQM entirely.
     if have uci; then
         for k in flow_offloading flow_offloading_hw nss_offloading; do
@@ -488,6 +494,7 @@ cmd_fix() {
     run uci set "sqm.${q}.qdisc=cake"
     run uci commit sqm
 
+    say "[5/5] Enabling and restarting the sqm service so the qdisc takes effect"
     if [ -x "${ROOT}/etc/init.d/sqm" ]; then
         run "${ROOT}/etc/init.d/sqm" enable
         run "${ROOT}/etc/init.d/sqm" restart
@@ -556,6 +563,144 @@ cmd_doctor() {
     lsmod 2>/dev/null | grep -E 'sch_cake|ifb|act_mirred' || say "no cake/ifb modules loaded"
 }
 
+# ---- interactive wizard ---------------------------------------------------
+
+ANS=""
+ask() {
+    # ask <prompt> [default] -> answer in $ANS
+    local prompt="$1" default="${2:-}" reply=""
+    printf '%s' "$prompt"
+    IFS= read -r reply || reply=""
+    [ -n "$reply" ] || reply="$default"
+    ANS=$reply
+}
+
+step() { printf '\n[Step %s/%s] %s\n' "$1" "$2" "$3"; }
+explain() { printf '   %s\n' "$1"; }
+
+ask_kbit() {
+    # ask_kbit <var> <prompt> <default>
+    local __out=""
+    while :; do
+        ask "$2" "$3"
+        case "$ANS" in
+            ''|*[!0-9]*) explain "'$ANS' is not a whole number of kbit/s - try again." ;;
+            *) __out=$ANS; break ;;
+        esac
+    done
+    eval "$1=\$__out"
+}
+
+# The per-VLAN engine and wizard ship in this repository next to this script,
+# or in /usr/local/sbin once install.sh has been run.
+find_vlan_tool() {
+    local here d
+    here=$(dirname "$0")
+    for d in "$here" /usr/local/sbin /root; do
+        if [ -f "$d/$1" ]; then printf '%s' "$d/$1"; return 0; fi
+    done
+    return 1
+}
+
+cmd_wizard() {
+    local total=7 dev up down suggest tool
+
+    printf '%s - guided setup\n' "$PROG"
+    printf 'Nothing is changed until you confirm at step 6.\n'
+
+    step 1 $total "What this is for"
+    explain "Bufferbloat is latency that shows up only when the line is busy: pings are"
+    explain "fine at idle, then climb while something uploads or downloads. It comes from"
+    explain "big queues in the router or modem."
+    explain "The cure is Smart Queue Management (SQM) with the 'cake' qdisc on the WAN:"
+    explain "short queues plus a send rate a little below the real line speed, so the"
+    explain "router queues packets fairly instead of the modem building a backlog."
+
+    step 2 $total "Reading the current state (read-only)"
+    explain "Firmware, package manager, WAN device, whether SQM is installed and enabled,"
+    explain "and which qdisc is really attached to the WAN right now."
+    cmd_check || true
+
+    step 3 $total "Measuring latency, idle vs under load (optional)"
+    explain "Pings once with the line idle, then again while downloading at full speed,"
+    explain "and compares the averages. A jump over 30 ms is bufferbloat."
+    explain "For an honest number run it from a LAN client too: the router's CPU may not"
+    explain "fill a fast line by itself."
+    ask "Run the latency test now? [Y/n]: " y
+    case "$ANS" in
+        [Nn]*) explain "Skipped." ;;
+        *) cmd_test --seconds 10 --streams 4 || true ;;
+    esac
+
+    step 4 $total "Choose how to shape traffic"
+    explain "1) SQM/cake on the WAN - one smart queue for the whole line (recommended;"
+    explain "   this is what 'fix' configures)."
+    explain "2) Per-VLAN QoS - HTB classes with cake leaves, one per bridge, so LAN, IoT,"
+    explain "   guest and Tailscale each get their own share and priority"
+    explain "   (glinet-vlan-qos.sh / glinet-vlan-qos-setup.sh from this repository)."
+    explain "3) Stop here and change nothing."
+    ask "Choice [1-3, default 1]: " 1
+    case "$ANS" in
+        2)
+            tool=$(find_vlan_tool glinet-vlan-qos-setup.sh || true)
+            if [ -n "$tool" ]; then
+                explain "Handing over to $tool - it asks for the per-VLAN ceilings and writes"
+                explain "/etc/gl-qos-vlan.conf; then glinet-vlan-qos.sh start applies it."
+                ( cd "$(dirname "$tool")" || exit 1; sh "$tool" )
+                return $?
+            fi
+            explain "glinet-vlan-qos-setup.sh was not found next to this script, in"
+            explain "/usr/local/sbin or in /root. It ships in this repository:"
+            explain "  https://github.com/wickedyoda/glinet-bufferbloat"
+            return 0
+            ;;
+        3) explain "Stopping. Nothing was changed."; return 0 ;;
+        *) : ;;
+    esac
+
+    dev=$(wan_device) || true
+    if [ -z "$dev" ]; then
+        die "could not determine the WAN device"
+    fi
+    case "$dev" in
+        br-*|lan*|tailscale*|lo)
+            die "resolved '${dev}', which is the LAN side - this is a mesh node; SQM belongs on the gateway" ;;
+    esac
+
+    step 5 $total "Rates"
+    explain "cake needs a ceiling to shape to: about 90-95% of your measured upload, so"
+    explain "the router (which can queue fairly) is the bottleneck and the modem never"
+    explain "builds a backlog. Leave download at 0: this script shapes egress only."
+    suggest=$(guess_rate "$dev" 2>/dev/null || echo 0)
+    if [ "$suggest" -gt 0 ] 2>/dev/null; then
+        explain "Link speed on $dev suggests about ${suggest} kbit/s upload (90%)."
+    else
+        explain "No usable link speed on $dev; enter your upload speed in kbit/s."
+    fi
+    ask_kbit up "Upload ceiling in kbit/s [${suggest}]: " "${suggest:-0}"
+    if [ "$up" = "0" ]; then
+        die "an upload rate is required; SQM not applied"
+    fi
+    ask_kbit down "Download ceiling in kbit/s [0 = upload only]: " 0
+
+    step 6 $total "Preview, then apply"
+    explain "This is exactly what 'fix --upload $up --download $down' would change:"
+    DRY_RUN=1 cmd_fix --upload "$up" --download "$down" || true
+    DRY_RUN=0
+    ask "Apply this now? [Y/n]: " y
+    case "$ANS" in
+        [Nn]*) explain "Not applied. Nothing was changed."; return 0 ;;
+    esac
+    cmd_fix --upload "$up" --download "$down" || return $?
+
+    step 7 $total "Verify"
+    explain "Re-reading the router: the egress qdisc on $dev should now be cake with the"
+    explain "rate we set, and the verdict should report SQM is active."
+    cmd_check || true
+    explain "To undo: $PROG revert     To measure again: $PROG test"
+    return 0
+}
+
 usage() {
     cat <<EOF
 $PROG -- check for bufferbloat on GL.iNet firmware 4.8.x-4.11.x and fix it
@@ -565,12 +710,19 @@ $PROG -- check for bufferbloat on GL.iNet firmware 4.8.x-4.11.x and fix it
   $PROG fix              enable SQM (cake) on the WAN
   $PROG revert           restore the configuration from before the last fix
   $PROG doctor           dump the raw environment
+  $PROG wizard           guided setup: explains each step, previews before changing
   $PROG --dry-run fix    show what fix would change
+
+With no arguments on a terminal, the wizard runs.
 EOF
 }
 
 main() {
     local cmd="check"
+    if [ $# -eq 0 ] && [ -t 0 ] && [ -t 1 ]; then
+        cmd_wizard
+        return
+    fi
     if [ "${1:-}" = "--dry-run" ]; then
         DRY_RUN=1
         shift
@@ -586,6 +738,7 @@ main() {
         fix)          cmd_fix "$@" ;;
         revert)       cmd_revert ;;
         doctor)       cmd_doctor ;;
+        wizard|setup|-i|--interactive) cmd_wizard ;;
         -h|--help|help) usage ;;
         *) usage >&2; exit 2 ;;
     esac
