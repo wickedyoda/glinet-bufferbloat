@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.3.0 — wizard rewritten for non-technical users
+
+- Wizard now clears the screen between steps, pauses with "press Enter to
+  continue", explains every step in plain language before doing it, and asks
+  Y/n before anything is applied (a "no" leaves the router untouched).
+- Step 2 shows a plain-language translation of the router state (router
+  software, connection, smart queue installed/on/off, hardware speed-up, QoS,
+  whether protection is on) instead of raw check output.
+- Rates are entered the way people know them: `90` or `90M` = 90 Mbit/s,
+  `90000` = kbit/s; unreadable input is explained and re-asked; a link-speed
+  suggestion is offered as the default. Download limiting is opt-in (default
+  no).
+- Option 3 stops the guide at step 4 without changes; declined confirmation at
+  step 6 leaves uci byte-identical (tested).
+- Sandbox: 66 checks, covering plain-language summary, Mbit parsing, bad
+  answer re-ask, decline, stop option.
+
 ## 1.2.0 — per-VLAN engine merged in; guided wizard
 
 - Merged the Glinet-Bandwidth-script repo: `glinet-vlan-qos.sh` (HTB + cake per

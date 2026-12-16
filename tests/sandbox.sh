@@ -397,22 +397,51 @@ expect_word "test: computes the delta" "+8.0"
 
 new_env disabled
 export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state" GLBB_SQM_INIT_LOG="$WORK/initwiz.log"
-run_pipe 'n\n1\n90000\n0\ny\n' "$SUT" wizard
+run_pipe 'n\n1\n90\nn\ny\n' "$SUT" wizard
 expect_rc "wizard: exits 0" 0
 expect_word "wizard: narrates step 1" "[Step 1/7]"
-expect_word "wizard: narrates step 5 rates" "[Step 5/7] Rates"
+expect_word "wizard: explains what it sees in plain words" "In short: the protection is off"
+expect_word "wizard: says smart queue is installed but off" "installed but switched OFF"
+expect_word "wizard: narrates step 5 rates" "[Step 5/7] How fast is your internet?"
+expect_word "wizard: says what will change" "here is exactly what will change"
 expect_word "wizard: shows the dry-run preview" "Dry run: nothing was changed"
-expect_word "wizard: narrates step 7 verify" "[Step 7/7] Verify"
+expect_word "wizard: shows the technical preview heading" "Technical preview (nothing has been changed yet):"
+expect_word "wizard: narrates step 7 verify" "[Step 7/7] Checking the result"
 [ "$(db_get sqm.wan.enabled)" = "1" ] && ok "wizard: applied after the confirmation" || nope "wizard: not applied"
-[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "wizard: used the entered rate" || nope "wizard: upload is $(db_get sqm.wan.upload)"
+[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "wizard: 90 read as 90 Mbit/s = 90000 kbit" || nope "wizard: upload is $(db_get sqm.wan.upload)"
+[ "$(db_get sqm.wan.qdisc)" = "cake" ] && ok "wizard: chose cake" || nope "wizard: qdisc is $(db_get sqm.wan.qdisc)"
+
+# 90M is understood the same way
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run_pipe 'n\n1\n90M\nn\ny\n' "$SUT" wizard
+[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "wizard: '90M' also read as Mbit/s" || nope "wizard: 90M gave $(db_get sqm.wan.upload)"
+
+# a bad answer is re-asked, not fatal
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run_pipe 'n\n1\nfast\n50\nn\ny\n' "$SUT" wizard
+expect_rc "wizard: re-asks after a bad answer" 0
+expect_word "wizard: explains the bad answer" "did not understand 'fast'"
+[ "$(db_get sqm.wan.upload)" = "50000" ] && ok "wizard: used the corrected answer" || nope "wizard: upload is $(db_get sqm.wan.upload)"
 
 # declining leaves the config untouched
 new_env disabled
 export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
 before=$(cat "$E/uci.db")
-run_pipe 'n\n1\n90000\n0\nn\n' "$SUT" wizard
+run_pipe 'n\n1\n90\nn\nn\n' "$SUT" wizard
 expect_rc "wizard: declining exits 0" 0
+expect_word "wizard: confirm prompt shown" "Apply these changes now? [Y/n]:"
 if [ "$before" = "$(cat "$E/uci.db")" ]; then ok "wizard: declined run left uci untouched"; else nope "wizard: declined run modified uci"; fi
+
+# option 3 stops without changes
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+before=$(cat "$E/uci.db")
+run_pipe 'n\n3\n' "$SUT" wizard
+expect_rc "wizard: stop option exits 0" 0
+expect_word "wizard: stop says nothing changed" "Nothing was changed"
+if [ "$before" = "$(cat "$E/uci.db")" ]; then ok "wizard: stop option left uci untouched"; else nope "wizard: stop option modified uci"; fi
 
 # ---- 10. usage ------------------------------------------------------------
 

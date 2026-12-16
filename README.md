@@ -22,13 +22,27 @@ below the real link rate.
 
 ## Guided wizard
 
-Run with no arguments on a terminal (or `./glinet-bufferbloat.sh wizard`) and it
-walks you through seven explained steps: what bufferbloat is, what the router
-looks like now, an optional latency measurement, a choice between SQM/cake on
-the WAN and the per-VLAN engine, the rate ceilings (suggested from link speed),
-a dry-run preview with a confirmation, and a verification pass. Nothing is
-changed before the confirmation at step 6. `fix` itself also narrates its five
-stages.
+Run with no arguments on a terminal (or `./glinet-bufferbloat.sh wizard`). It is
+written for someone who has never heard of a qdisc: plain words, the screen
+clears between steps, each step is explained before it happens, and every page
+waits for Enter so you can read it at your own pace.
+
+- 1/7 what the problem is (bufferbloat in everyday terms) and how the fix works
+- 2/7 a look at the router, translated to plain sentences ("Smart queue feature:
+  installed but switched OFF"), nothing changed
+- 3/7 optional ~20 s test: ping when idle vs while downloading, with how to read
+  the numbers; can be skipped
+- 4/7 choice: simple (smart queue for the whole connection) · advanced (per-VLAN
+  tool) · stop
+- 5/7 your internet speed: type `90` for 90 Mbit/s or `90000` for kbit/s; a bad
+  answer is explained and asked again; 90 % suggestion from link speed if known
+- 6/7 plain summary of what will change, the technical preview, and a Y/n
+  question — nothing on the router changes until you answer yes
+- 7/7 checks the result and tells you in one sentence whether the line is now
+  protected, then the three commands worth remembering (revert, check, test)
+
+`fix` itself narrates its five stages too. `check`'s own output stays technical
+for scripts and CI.
 
 ## Quick start
 
