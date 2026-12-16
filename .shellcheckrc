@@ -1,0 +1,3 @@
+# Target shell is busybox ash on OpenWrt, which supports `local` (SC3043) and
+# `set -o pipefail` even though POSIX does not require either.
+disable=SC3043

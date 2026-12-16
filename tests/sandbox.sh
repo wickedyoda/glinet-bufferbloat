@@ -30,10 +30,15 @@ expect_rc() {
     if [ "$rc" = "$2" ]; then ok "$1"; else nope "$1 (rc=$rc want $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
 }
 expect_word() {
-    if printf '%s' "$out" | grep -q -- "$2"; then ok "$1"; else nope "$1 (missing: $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
+    if printf '%s' "$out" | grep -qF -- "$2"; then ok "$1"; else nope "$1 (missing: $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
 }
 expect_not_word() {
-    if printf '%s' "$out" | grep -q -- "$2"; then nope "$1 (found: $2)"; else ok "$1"; fi
+    if printf '%s' "$out" | grep -qF -- "$2"; then nope "$1 (found: $2)"; else ok "$1"; fi
+}
+run_pipe() {
+    _input=$1; shift
+    rc=0
+    out=$(printf "$_input" | GLBB_ROOT="$E" PATH="$STUBS:$E/usr/bin:$E/bin:/usr/bin:/bin" "$@" 2>&1) || rc=$?
 }
 db_get() { awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$E/uci.db" 2>/dev/null; }
 
@@ -387,6 +392,27 @@ expect_rc "test: exits 0 (mild is not a failure)" 0
 expect_word "test: reports idle latency" "idle:   4.5"
 expect_word "test: reports loaded latency" "loaded: 12.5"
 expect_word "test: computes the delta" "+8.0"
+
+# ---- 9b. wizard: explains each step, previews, applies on confirm ---------
+
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state" GLBB_SQM_INIT_LOG="$WORK/initwiz.log"
+run_pipe 'n\n1\n90000\n0\ny\n' "$SUT" wizard
+expect_rc "wizard: exits 0" 0
+expect_word "wizard: narrates step 1" "[Step 1/7]"
+expect_word "wizard: narrates step 5 rates" "[Step 5/7] Rates"
+expect_word "wizard: shows the dry-run preview" "Dry run: nothing was changed"
+expect_word "wizard: narrates step 7 verify" "[Step 7/7] Verify"
+[ "$(db_get sqm.wan.enabled)" = "1" ] && ok "wizard: applied after the confirmation" || nope "wizard: not applied"
+[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "wizard: used the entered rate" || nope "wizard: upload is $(db_get sqm.wan.upload)"
+
+# declining leaves the config untouched
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+before=$(cat "$E/uci.db")
+run_pipe 'n\n1\n90000\n0\nn\n' "$SUT" wizard
+expect_rc "wizard: declining exits 0" 0
+if [ "$before" = "$(cat "$E/uci.db")" ]; then ok "wizard: declined run left uci untouched"; else nope "wizard: declined run modified uci"; fi
 
 # ---- 10. usage ------------------------------------------------------------
 

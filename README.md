@@ -8,6 +8,28 @@ downloading. The fix is Smart Queue Management — SQM with the `cake` qdisc —
 which makes the router queue packets fairly and cap its own send rate just
 below the real link rate.
 
+## What is in this repo
+
+| File | What it is |
+| --- | --- |
+| `glinet-bufferbloat.sh` | The SQM/bufferbloat script: `check`, `test`, `fix`, `revert`, `doctor`, and a guided `wizard`. MIT. |
+| `glinet-vlan-qos.sh` | Per-VLAN QoS engine (HTB tree with cake leaves, one class per bridge, fwmark via nftables), merged from [Glinet-Bandwidth-script](https://github.com/wickedyoda/Glinet-Bandwidth-script). GPL-3.0. |
+| `glinet-vlan-qos-setup.sh` | Setup wizard for the per-VLAN engine. GPL-3.0. |
+| `install.sh` | Verifies checksums and installs the per-VLAN engine to `/usr/local/sbin`. GPL-3.0. |
+| `checksums.txt` | SHA-256 of the two installable per-VLAN scripts. |
+| `tests/sandbox.sh` | 53 checks for `glinet-bufferbloat.sh` against a fake router. |
+| `tests/smoke.sh` | Router-free checks for the per-VLAN scripts, run in `openwrt/rootfs` containers. |
+
+## Guided wizard
+
+Run with no arguments on a terminal (or `./glinet-bufferbloat.sh wizard`) and it
+walks you through seven explained steps: what bufferbloat is, what the router
+looks like now, an optional latency measurement, a choice between SQM/cake on
+the WAN and the per-VLAN engine, the rate ceilings (suggested from link speed),
+a dry-run preview with a confirmation, and a verification pass. Nothing is
+changed before the confirmation at step 6. `fix` itself also narrates its five
+stages.
+
 ## Quick start
 
 On the router (SSH, root):
@@ -141,6 +163,26 @@ anything:
 Thresholds: `+5 ms` or less is clean, `+5` to `+30` is mild, above `+30 ms` is
 bufferbloat.
 
+## Per-VLAN bandwidth priority
+
+The engine from [Glinet-Bandwidth-script](https://github.com/wickedyoda/Glinet-Bandwidth-script)
+lives here now: WAN-rooted HTB with a cake leaf per bridge so LAN, IoT, guest and
+Tailscale each get their own share and priority (egress only, no IFB). Install
+and use:
+
+```sh
+sh install.sh                    # verifies checksums, installs to /usr/local/sbin
+glinet-vlan-qos-setup.sh         # wizard: writes /etc/gl-qos-vlan.conf
+glinet-vlan-qos.sh start         # apply
+glinet-vlan-qos.sh status        # model, WAN, classes, nft rules
+glinet-vlan-qos.sh stop          # idempotent undo
+glinet-vlan-qos.sh detect        # what model was seen in /etc/board.json
+```
+
+Models recognised by detection: Flint 2/3/3e/4, Slate 7 / 7 Pro, Beryl 7, and
+now Velica 7 (`gl-vb7200be`), Velica 7 node (`gl-vb3600be`) and Mudi E5800
+(`qcom,sdxpinn-idp`). An unknown model is named and shaping still runs.
+
 ## Notes
 
 - SQM is CPU work. On a very fast connection it can reduce peak throughput;
@@ -166,4 +208,8 @@ actionlint, gitleaks, zizmor and this suite on every push and pull request.
 
 ## License
 
-MIT
+`glinet-bufferbloat.sh` and its tests: MIT (see [LICENSE](LICENSE)).
+
+`glinet-vlan-qos.sh`, `glinet-vlan-qos-setup.sh`, `install.sh`, `checksums.txt`
+and `tests/smoke.sh` are GPL-3.0, carried over from Glinet-Bandwidth-script
+(see [LICENSE-GPL-3.0](LICENSE-GPL-3.0)).

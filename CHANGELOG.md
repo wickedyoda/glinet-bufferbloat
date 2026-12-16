@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.2.0 — per-VLAN engine merged in; guided wizard
+
+- Merged the Glinet-Bandwidth-script repo: `glinet-vlan-qos.sh` (HTB + cake per
+  VLAN), `glinet-vlan-qos-setup.sh`, `install.sh` (now pointing at this repo's
+  `main`), `checksums.txt`, `tests/smoke.sh`. Those files stay GPL-3.0.
+- Engine/wizard model detection extended to Velica 7 (`gl-vb7200be`), Velica 7
+  node (`gl-vb3600be`) and Mudi E5800 (`qcom,sdxpinn-idp`); version 1.2.0 across
+  the per-VLAN scripts, checksums regenerated.
+- `glinet-bufferbloat.sh`: interactive `wizard` (default when run with no
+  arguments on a terminal) — seven explained steps, latency test optional,
+  choice of SQM/cake vs per-VLAN handoff, rate suggestion from ethtool,
+  dry-run preview, confirmation, then verify. `fix` narrates its five stages.
+- Sandbox: 53 checks (wizard apply/decline, step narration, exact strings).
+
 ## 1.1.0 — Mudi 4.10.4 and fleet-wide fixes
 
 - Wan device resolution: default route now outranks `uci network.wan.device`
