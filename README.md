@@ -54,9 +54,23 @@ environment error, `3` SQM present but not shaping, `4` no SQM installed.
 
 ## What it knows about firmware 4.8 – 4.11
 
-Verified against a live GL.iNet router on **4.11.0** (OpenWrt 25.12-SNAPSHOT,
-kernel 6.12.94, `apk`, `gl-sdk4-sqm` + `sqm-scripts` 1.7.2, cake module built
-in), and written to tolerate the older range:
+Probed read-only on the routers below, all on firmware **4.11.0**
+(OpenWrt 25.12-SNAPSHOT, kernel 6.12.94, `apk`, `sch_cake` + `ifb` built in),
+and written to tolerate the older range:
+
+| Unit | SoC | WAN device | SQM state found |
+| --- | --- | --- | --- |
+| GL-BE14000 (Flint 4) | MT7988A | `eth2`, 1000 Mb/s | `gl-sdk4-sqm` + `sqm-scripts` 1.7.2 installed; service and `wan` queue both `enabled=0`; rates pre-filled 987000/893000 kbit |
+| GL-VB7200BE (Velica 7 main) | MT7988D | `eth1`, 2500 Mb/s | installed; service and `wan` queue `enabled=0`; rates **0** (so `fix` needs `--upload` or a working `ethtool`); `cake-autorate` config present (`enabled=0`); root qdisc left as `htb` by GL's QoS |
+| GL-VB3600BE (Velica 7 node ×2) | MT7987B | none (mesh node) | **SQM not installed at all** — but `sqm-scripts-1.7.2-r1` and `kmod-sched-cake-6.12.94-r1` are in its apk feed, so `fix` installs them |
+
+And one older unit, which is a different animal:
+
+| Unit | SoC | OS | What is there |
+| --- | --- | --- | --- |
+| GL-E5800 (Mudi) | Qualcomm SDXPINN | **4.10.4** / OpenWrt 23.05.4 / kernel 5.15.170 / **opkg at `/bin/opkg`** | SQM installed (`/etc/init.d/sqm` enroled as `S50sqm`); config is a single `sqm.eth1` queue bound to `br-lan`, **disabled**, rates 0; `sqm.@service[0]` holds only `inited`; no `network.interface.wan` in ubus at all — the WAN is cellular `rmnet_data0` via the default route |
+
+What that means for the script:
 
 - **4.8.x has no built-in SQM.** It is opkg-based (OpenWrt 23.05 on most
   models) and `luci-app-sqm` / `sqm-scripts` have to be installed. `fix` does
@@ -77,6 +91,30 @@ in), and written to tolerate the older range:
   `nss_offloading` under `firewall.@defaults[0]` (the NSS flag is present on
   Qualcomm models). The admin panel does the same when SQM is switched on in
   4.9+.
+- **GL's QoS toggle is `qos.general.enable`**, not `enabled` (seen on both the
+  BE14000 and the VB7200BE); `check` matches either spelling. On MediaTek
+  models GL's QoS leaves an `htb` root qdisc on the WAN even when disabled,
+  so `tc` showing `htb` there does not mean QoS is running — the uci key
+  does.
+- **Nodes without SQM** (VB3600BE) report exit 4; `fix` installs
+  `sqm-scripts` + `kmod-sched-cake` from the apk feed and configures a `wan`
+  queue. On a mesh node there is no WAN of its own, so `fix` refuses when the
+  resolved device is a bridge (`br-lan`, …) — SQM belongs on the gateway.
+- **4.10.x (Mudi) has a thinner service section.** `sqm.@service[0]` exists
+  but carries only `inited`; `enabled`, `qdisc` and the rates live on the
+  queue alone. `check` therefore treats the service section as meaningful
+  only when it actually has `enabled` or `qdisc` (4.11+), and `fix` on a
+  4.10 box writes queue keys only — no invented `@service` keys the GL UI
+  never sets.
+- **The WAN device comes from the running state, not the config.** Order is
+  `ubus network.interface.wan` → default route (`ip route`, skipping
+  `tailscale*`/`lo`) → `uci network.wan.device`. On the Mudi there is no
+  `network.interface.wan` object and `network.wan.device` is `eth0` while the
+  real egress is `rmnet_data0`; the default route is the only honest source.
+- **`opkg` may live only at `/bin/opkg`** (Mudi did) — package detection
+  probes the absolute paths as well as `PATH`.
+- **Cellular WAN has no useful `ethtool` speed**, so on the Mudi a rate must be
+  passed: `fix --upload 30000` (modem upload varies with signal).
 
 ## Measuring honestly
 
