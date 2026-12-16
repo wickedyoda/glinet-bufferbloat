@@ -1,0 +1,328 @@
+#!/bin/sh
+# sandbox.sh -- exercise glinet-bufferbloat.sh against a fake GL.iNet router.
+#
+# No real router is touched: uci, tc, ubus, ip, ping and the package manager
+# are stubs, /etc lives under GLBB_ROOT, and the init script writes tc state.
+# Proves the decisions the script makes -- what it reports, what it writes, and
+# that revert puts the configuration back.
+
+# shellcheck shell=dash
+set -eu
+
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+SUT="$HERE/glinet-bufferbloat.sh"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+PASS=0
+FAIL=0
+
+ok()   { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
+nope() { FAIL=$((FAIL + 1)); printf 'FAIL %s\n' "$1"; }
+
+rc=0
+out=""
+run() {
+    rc=0
+    out=$(GLBB_ROOT="$E" PATH="$STUBS:$E/usr/bin:$E/bin:/usr/bin:/bin" "$@" 2>&1) || rc=$?
+}
+expect_rc() {
+    if [ "$rc" = "$2" ]; then ok "$1"; else nope "$1 (rc=$rc want $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
+}
+expect_word() {
+    if printf '%s' "$out" | grep -q -- "$2"; then ok "$1"; else nope "$1 (missing: $2)"; printf '%s\n' "$out" | sed 's/^/      /' | head -12; fi
+}
+db_get() { awk -F= -v k="$1" '$1==k {print substr($0, length(k)+2); exit}' "$E/uci.db" 2>/dev/null; }
+
+# ---- stubs ----------------------------------------------------------------
+
+STUBS="$WORK/bin"
+mkdir -p "$STUBS"
+
+cat > "$STUBS/uci" <<'STUB'
+#!/bin/sh
+DB="$GLBB_UCI_DB"
+q=0
+if [ "${1:-}" = "-q" ]; then q=1; shift; fi
+cmd=${1:-}
+if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
+  get)
+    key=$1
+    if ! awk -F= -v k="$key" '$1==k {f=1} END{exit !f}' "$DB"; then
+        [ "$q" = 1 ] || echo "uci: Entry not found" >&2
+        exit 1
+    fi
+    awk -F= -v k="$key" '$1==k {print substr($0, length(k)+2); exit}' "$DB"
+    ;;
+  set)
+    kv=$1
+    key=${kv%%=*}; val=${kv#*=}
+    awk -F= -v k="$key" '$1!=k' "$DB" > "$DB.tmp"
+    printf '%s=%s\n' "$key" "$val" >> "$DB.tmp"
+    mv "$DB.tmp" "$DB"
+    ;;
+  delete)
+    key=$1
+    awk -F= -v k="$key" '$1!=k' "$DB" > "$DB.tmp"
+    mv "$DB.tmp" "$DB"
+    ;;
+  commit)
+    cp "$DB" "${GLBB_ROOT}/etc/config/${1:-sqm}"
+    ;;
+  show)
+    awk -F= -v p="$1." '
+      index($0, p)==1 {
+        k=$1
+        v=substr($0, length(k)+2)
+        split(k, parts, ".")
+        if (length(parts)==2) printf "%s=%s\n", k, v
+        else printf "%s=%s\n", k, v
+      }' "$DB"
+    ;;
+esac
+STUB
+
+cat > "$STUBS/tc" <<'STUB'
+#!/bin/sh
+dev=$4
+state=$(cat "$GLBB_TC_STATE" 2>/dev/null || echo noqueue)
+case "$dev" in
+  ifb*) echo "qdisc noqueue 0: dev $dev root refcnt 2" ;;
+  *)
+    if [ "$state" = cake ]; then
+        echo "qdisc cake 8001: dev $dev root refcnt 2 bandwidth 90Mbit besteffort"
+    else
+        echo "qdisc noqueue 0: dev $dev root refcnt 2"
+    fi
+    ;;
+esac
+STUB
+
+cat > "$STUBS/ubus" <<'STUB'
+#!/bin/sh
+printf '{"up":true,"l3_device":"eth2","device":"eth2","proto":"dhcp"}\n'
+STUB
+
+cat > "$STUBS/ip" <<'STUB'
+#!/bin/sh
+echo "default via 192.168.1.1 dev eth2 proto dhcp src 192.168.1.2 metric 10"
+STUB
+
+cat > "$STUBS/ping" <<'STUB'
+#!/bin/sh
+if [ -f "$GLBB_LOAD_MARK" ]; then
+    echo "rtt min/avg/max/mdev = 0.045/12.500/14.000/0.500 ms"
+else
+    echo "rtt min/avg/max/mdev = 0.045/4.500/5.000/0.200 ms"
+fi
+STUB
+
+cat > "$STUBS/curl" <<'STUB'
+#!/bin/sh
+touch "$GLBB_LOAD_MARK"
+sleep 30
+STUB
+
+chmod +x "$STUBS"/*
+
+PKG_STUB="$WORK/pkg-stub"
+cat > "$PKG_STUB" <<'STUB'
+#!/bin/sh
+name=$(basename "$0")
+echo "$name $*" >> "$GLBB_PKG_LOG"
+case "$*" in
+  *add*sqm-scripts*|*install*sqm-scripts*)
+    mkdir -p "$GLBB_ROOT/usr/lib/sqm" "$GLBB_ROOT/etc/init.d" "$GLBB_ROOT/etc/config"
+    : > "$GLBB_ROOT/usr/lib/sqm/run.sh"
+    cp "$GLBB_INIT_TEMPLATE" "$GLBB_ROOT/etc/init.d/sqm"
+    chmod +x "$GLBB_ROOT/etc/init.d/sqm"
+    ;;
+esac
+STUB
+chmod +x "$PKG_STUB"
+
+INIT_TEMPLATE="$WORK/init-sqm"
+cat > "$INIT_TEMPLATE" <<'STUB'
+#!/bin/sh
+echo "sqm $*" >> "$GLBB_SQM_INIT_LOG"
+if [ "$1" = "restart" ]; then
+    if [ "$(uci -q get sqm.wan.enabled 2>/dev/null || echo 0)" = "1" ]; then
+        echo cake > "$GLBB_TC_STATE"
+    else
+        echo noqueue > "$GLBB_TC_STATE"
+    fi
+fi
+STUB
+chmod +x "$INIT_TEMPLATE"
+
+GLBB_INIT_TEMPLATE="$INIT_TEMPLATE"
+export GLBB_UCI_DB GLBB_TC_STATE GLBB_SQM_INIT_LOG GLBB_PKG_LOG GLBB_INIT_TEMPLATE GLBB_ROOT
+
+# ---- fake router ----------------------------------------------------------
+
+new_env() {
+    variant=$1
+    E="$WORK/$variant"
+    mkdir -p "$E/etc/config" "$E/etc/init.d" "$E/usr/lib/sqm" "$E/usr/bin" "$E/bin"
+    echo "4.11.0" > "$E/etc/glversion"
+    echo 'PRETTY_NAME="OpenWrt 25.12-SNAPSHOT"' > "$E/etc/os-release"
+    DB="$E/uci.db"
+    : > "$DB"
+    echo "firewall.@defaults[0].flow_offloading=0" >> "$DB"
+    echo "firewall.@defaults[0].flow_offloading_hw=0" >> "$DB"
+    echo "firewall.@defaults[0].nss_offloading=0" >> "$DB"
+
+    if [ "$variant" = "48" ]; then
+        echo "4.8.2" > "$E/etc/glversion"
+        echo 'PRETTY_NAME="OpenWrt 23.05.5"' > "$E/etc/os-release"
+        cp "$PKG_STUB" "$E/bin/opkg"
+        rm -rf "$E/usr/lib/sqm" "$E/etc/init.d/sqm"
+        cp "$DB" "$E/etc/config/sqm"
+        return 0
+    fi
+
+    cp "$PKG_STUB" "$E/usr/bin/apk"
+    case "$variant" in
+      enabled|disabled|acceleration)
+        cp "$INIT_TEMPLATE" "$E/etc/init.d/sqm"; chmod +x "$E/etc/init.d/sqm"
+        : > "$E/usr/lib/sqm/run.sh"
+        ;;
+      nosqm)
+        rm -rf "$E/usr/lib/sqm" "$E/etc/init.d/sqm"
+        ;;
+    esac
+
+    if [ "$variant" != "nosqm" ]; then
+        echo "sqm.@service[0]=service" >> "$DB"
+        echo "sqm.@service[0].qdisc=cake" >> "$DB"
+        echo "sqm.@service[0].upload=987000" >> "$DB"
+        echo "sqm.@service[0].download=893000" >> "$DB"
+        echo "sqm.wan=queue" >> "$DB"
+        echo "sqm.wan.interface=eth2" >> "$DB"
+        echo "sqm.wan.qdisc=cake" >> "$DB"
+        case "$variant" in
+          enabled)
+            echo "sqm.@service[0].enabled=1" >> "$DB"
+            echo "sqm.wan.enabled=1" >> "$DB"
+            echo "sqm.wan.upload=987000" >> "$DB"
+            echo "sqm.wan.download=893000" >> "$DB"
+            echo cake > "$E/tc.state"
+            ;;
+          disabled)
+            echo "sqm.@service[0].enabled=0" >> "$DB"
+            echo "sqm.wan.enabled=0" >> "$DB"
+            echo "sqm.wan.upload=987000" >> "$DB"
+            echo "sqm.wan.download=893000" >> "$DB"
+            echo noqueue > "$E/tc.state"
+            ;;
+          acceleration)
+            echo "sqm.@service[0].enabled=1" >> "$DB"
+            echo "sqm.wan.enabled=1" >> "$DB"
+            echo "sqm.wan.upload=90000" >> "$DB"
+            echo "sqm.wan.download=0" >> "$DB"
+            awk -F= 'BEGIN{OFS="="} $1=="firewall.@defaults[0].flow_offloading"{$2=1} {print}' "$DB" > "$DB.t"
+            mv "$DB.t" "$DB"
+            echo noqueue > "$E/tc.state"
+            ;;
+        esac
+        cp "$DB" "$E/etc/config/sqm"
+    fi
+}
+
+# ---- 1. check: disabled ---------------------------------------------------
+
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+export GLBB_SQM_INIT_LOG="$WORK/init.log" GLBB_PKG_LOG="$WORK/pkg.log"
+run "$SUT" check
+expect_rc "check: disabled SQM exits 3" 3
+expect_word "check: reports queue disabled" "but is disabled"
+expect_word "check: names the unshaped qdisc" "not shaped"
+
+# ---- 2. check: enabled and shaping ---------------------------------------
+
+new_env enabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run "$SUT" check
+expect_rc "check: shaping SQM exits 0" 0
+expect_word "check: egress shaped by cake" "shaped by cake"
+expect_word "check: verdict active" "SQM is active"
+
+# ---- 3. check: acceleration conflict -------------------------------------
+
+new_env acceleration
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run "$SUT" check
+expect_rc "check: acceleration conflict exits 3" 3
+expect_word "check: flags Network Acceleration" "Network Acceleration is on"
+
+# ---- 4. check: firmware 4.11 without SQM ---------------------------------
+
+new_env nosqm
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run "$SUT" check
+expect_rc "check: no SQM installed exits 4" 4
+expect_word "check: says no SQM" "no SQM installed"
+
+# ---- 5. dry-run fix changes nothing --------------------------------------
+
+new_env disabled
+before=$(cat "$E/uci.db")
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+run "$SUT" --dry-run fix
+expect_rc "dry-run fix exits 0" 0
+if [ "$before" = "$(cat "$E/uci.db")" ]; then ok "dry-run: uci untouched"; else nope "dry-run: uci was modified"; fi
+
+# ---- 6. fix on a disabled 4.11 box ---------------------------------------
+
+new_env disabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+export GLBB_SQM_INIT_LOG="$WORK/init2.log"
+run "$SUT" fix --upload 90000
+expect_rc "fix: exits 0" 0
+[ "$(db_get sqm.@service[0].enabled)" = "1" ] && ok "fix: service section enabled" || nope "fix: service enabled not set"
+[ "$(db_get sqm.wan.enabled)" = "1" ] && ok "fix: wan queue enabled" || nope "fix: queue enabled not set"
+[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "fix: upload rate written" || nope "fix: upload rate not written ($(db_get sqm.wan.upload))"
+[ "$(db_get sqm.wan.qdisc)" = "cake" ] && ok "fix: cake selected" || nope "fix: qdisc not cake"
+grep -q 'sqm.wan.enabled=1' "$E/etc/config/sqm" 2>/dev/null && ok "fix: config committed before restart" || nope "fix: config not committed"
+grep -q 'sqm restart' "$GLBB_SQM_INIT_LOG" 2>/dev/null && ok "fix: sqm service restarted" || nope "fix: sqm not restarted"
+[ "$(cat "$E/tc.state")" = "cake" ] && ok "fix: tc now shows cake" || nope "fix: tc state is $(cat "$E/tc.state")"
+
+run "$SUT" check
+expect_rc "fix: check after fix exits 0" 0
+
+# ---- 7. revert ------------------------------------------------------------
+
+run "$SUT" revert
+expect_rc "revert: exits 0" 0
+grep -q 'sqm.wan.enabled=0' "$E/etc/config/sqm" && ok "revert: config restored" || nope "revert: config not restored"
+
+# ---- 8. fix on 4.8 installs sqm-scripts first ----------------------------
+
+new_env 48
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state" GLBB_PKG_LOG="$WORK/pkg48.log"
+run "$SUT" fix --upload 90000
+expect_rc "4.8 fix: exits 0" 0
+grep -q 'opkg install sqm-scripts' "$GLBB_PKG_LOG" 2>/dev/null && ok "4.8 fix: installed sqm-scripts via opkg" || nope "4.8 fix: opkg install not called"
+[ "$(db_get sqm.wan.upload)" = "90000" ] && ok "4.8 fix: rate written" || nope "4.8 fix: no queue written"
+
+# ---- 9. test: latency under load -----------------------------------------
+
+new_env enabled
+export GLBB_UCI_DB="$E/uci.db" GLBB_TC_STATE="$E/tc.state"
+export GLBB_LOAD_MARK="$WORK/loadmark"
+rm -f "$GLBB_LOAD_MARK"
+run "$SUT" test --seconds 6 --streams 2
+expect_rc "test: exits 0 (mild is not a failure)" 0
+expect_word "test: reports idle latency" "idle:   4.5"
+expect_word "test: reports loaded latency" "loaded: 12.5"
+expect_word "test: computes the delta" "+8.0"
+
+# ---- 10. usage ------------------------------------------------------------
+
+run "$SUT" nonsense
+expect_rc "unknown command exits 2" 2
+
+printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
+[ "$FAIL" -eq 0 ]

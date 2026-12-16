@@ -1,0 +1,40 @@
+name: checks
+description: Lint and security scans shared by CI and the required status checks.
+
+runs:
+  using: composite
+  steps:
+    - name: Shell lint
+      shell: bash
+      run: |
+        set -euo pipefail
+        mapfile -t scripts < <(git ls-files '*.sh')
+        printf 'linting %d shell files\n' "${#scripts[@]}"
+        # dash is the closest shellcheck dialect to the ash these run on, and
+        # warning level keeps the gate on real defects rather than style.
+        shellcheck -s dash -S warning "${scripts[@]}"
+
+    - name: Shell syntax
+      shell: bash
+      run: |
+        set -euo pipefail
+        for f in $(git ls-files '*.sh'); do sh -n "$f"; done
+
+    - name: Workflow lint (actionlint)
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7
+
+    - name: Secret scan (gitleaks)
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 \
+          detect --source /repo --redact --no-banner --verbose
+
+    - name: Workflow security scan (zizmor)
+      shell: bash
+      run: |
+        set -euo pipefail
+        pipx run zizmor --format plain --min-severity medium .github/workflows
